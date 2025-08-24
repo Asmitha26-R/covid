@@ -1,0 +1,200 @@
+-- =========================================
+-- COVID-19 Data Analytics (SQLite)
+-- =========================================
+PRAGMA foreign_keys = ON;
+
+-- 1) Reference table (countries + population for per-million metrics)
+DROP TABLE IF EXISTS countries;
+CREATE TABLE countries (
+  country_code TEXT PRIMARY KEY,          -- ISO2/ISO3 or your dataset’s code
+  country_name TEXT NOT NULL UNIQUE,
+  population   INTEGER CHECK(population >= 0)
+);
+
+-- 2) Daily facts table
+DROP TABLE IF EXISTS covid_daily;
+CREATE TABLE covid_daily (
+  id            INTEGER PRIMARY KEY,
+  report_date   DATE    NOT NULL,         -- 'YYYY-MM-DD'
+  country_code  TEXT    NOT NULL,
+  new_cases     INTEGER DEFAULT 0 CHECK(new_cases  >= 0),
+  new_deaths    INTEGER DEFAULT 0 CHECK(new_deaths >= 0),
+  new_tests     INTEGER DEFAULT 0 CHECK(new_tests  >= 0),
+  new_vax       INTEGER DEFAULT 0 CHECK(new_vax    >= 0),
+  FOREIGN KEY (country_code) REFERENCES countries(country_code)
+);
+
+-- 3) Helpful indexes
+CREATE INDEX IF NOT EXISTS idx_cd_country_date ON covid_daily(country_code, report_date);
+CREATE INDEX IF NOT EXISTS idx_cd_date ON covid_daily(report_date);
+
+-- 4) (OPTION A) Minimal seed so queries run immediately
+INSERT INTO countries (country_code, country_name, population) VALUES
+('IN','India', 1393409038),
+('US','United States', 331893745),
+('BR','Brazil', 213993437);
+
+INSERT INTO covid_daily (report_date,country_code,new_cases,new_deaths,new_tests,new_vax) VALUES
+('2021-05-01','IN',401078,4187,1520000,2500000),
+('2021-05-02','IN',392488,3689,1470000,2400000),
+('2021-05-01','US',  49734,  715,  980000,1800000),
+('2021-05-02','US',  41549,  593,  910000,1600000),
+('2021-05-01','BR',  66694, 2971,  320000, 900000),
+('2021-05-02','BR',  28935,  983,  290000, 850000);
+
+-- 4) (OPTION B) Import full Kaggle/OWID CSV:
+-- Use DB Browser for SQLite -> Import -> CSV into 'covid_daily'
+-- Make sure columns map to the schema. Replace null/blank with 0 for numerics.
+
+-- 5) Cleaning helpers (if needed for imported data)
+-- Example: make any NULL numeric into 0
+UPDATE covid_daily SET
+  new_cases  = IFNULL(new_cases,  0),
+  new_deaths = IFNULL(new_deaths, 0),
+  new_tests  = IFNULL(new_tests,  0),
+  new_vax    = IFNULL(new_vax,    0);
+
+-- ==========================
+-- ANALYTICAL QUERIES & VIEWS
+-- ==========================
+
+-- A) Cumulative totals by country (cases/deaths/tests/vax)
+DROP VIEW IF EXISTS v_country_cumulative;
+CREATE VIEW v_country_cumulative AS
+SELECT
+  c.country_code,
+  c.country_name,
+  SUM(d.new_cases)  AS total_cases,
+  SUM(d.new_deaths) AS total_deaths,
+  SUM(d.new_tests)  AS total_tests,
+  SUM(d.new_vax)    AS total_vaccinations
+FROM countries c
+JOIN covid_daily d ON d.country_code = c.country_code
+GROUP BY c.country_code, c.country_name;
+
+-- B) Top 10 countries by cumulative cases
+-- (Run directly)
+SELECT * FROM v_country_cumulative
+ORDER BY total_cases DESC
+LIMIT 10;
+
+-- C) Global daily totals
+DROP VIEW IF EXISTS v_global_daily;
+CREATE VIEW v_global_daily AS
+SELECT
+  report_date,
+  SUM(new_cases)  AS world_new_cases,
+  SUM(new_deaths) AS world_new_deaths,
+  SUM(new_tests)  AS world_new_tests,
+  SUM(new_vax)    AS world_new_vax
+FROM covid_daily
+GROUP BY report_date
+ORDER BY report_date;
+
+-- D) 7-day rolling average of new cases per country
+-- (SQLite window functions supported in modern versions)
+DROP VIEW IF EXISTS v_country_7d_avg_cases;
+CREATE VIEW v_country_7d_avg_cases AS
+SELECT
+  country_code,
+  report_date,
+  new_cases,
+  ROUND(AVG(new_cases) OVER (
+    PARTITION BY country_code
+    ORDER BY report_date
+    ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+  ), 2) AS avg_cases_7d
+FROM covid_daily;
+
+-- E) Case Fatality Ratio (CFR) and Positivity Rate (country overall)
+DROP VIEW IF EXISTS v_country_risks;
+CREATE VIEW v_country_risks AS
+WITH totals AS (
+  SELECT country_code,
+         SUM(new_cases)  AS cases,
+         SUM(new_deaths) AS deaths,
+         SUM(new_tests)  AS tests
+  FROM covid_daily
+  GROUP BY country_code
+)
+SELECT
+  c.country_code,
+  c.country_name,
+  cases,
+  deaths,
+  tests,
+  ROUND(CASE WHEN cases = 0 THEN 0.0 ELSE deaths * 1.0 / cases END, 4) AS cfr_ratio,
+  ROUND(CASE WHEN tests = 0 THEN 0.0 ELSE cases * 1.0 / tests END, 4)   AS positivity_ratio
+FROM totals t
+JOIN countries c ON c.country_code = t.country_code;
+
+-- F) Per-million metrics (requires 'population' in countries)
+DROP VIEW IF EXISTS v_country_per_million;
+CREATE VIEW v_country_per_million AS
+SELECT
+  c.country_code,
+  c.country_name,
+  ROUND(SUM(d.new_cases)  * 1000000.0 / NULLIF(c.population,0), 2) AS cases_per_million,
+  ROUND(SUM(d.new_deaths) * 1000000.0 / NULLIF(c.population,0), 2) AS deaths_per_million,
+  ROUND(SUM(d.new_tests)  * 1000000.0 / NULLIF(c.population,0), 2) AS tests_per_million
+FROM countries c
+JOIN covid_daily d ON d.country_code = c.country_code
+GROUP BY c.country_code, c.country_name;
+
+-- G) Day-over-day growth rate in cases per country
+DROP VIEW IF EXISTS v_country_growth;
+CREATE VIEW v_country_growth AS
+WITH seq AS (
+  SELECT
+    country_code,
+    report_date,
+    new_cases,
+    LAG(new_cases) OVER (PARTITION BY country_code ORDER BY report_date) AS prev_cases
+  FROM covid_daily
+)
+SELECT
+  country_code,
+  report_date,
+  new_cases,
+  ROUND(CASE
+        WHEN prev_cases IS NULL OR prev_cases = 0 THEN NULL
+        ELSE (new_cases - prev_cases) * 1.0 / prev_cases
+      END, 4) AS growth_rate
+FROM seq;
+
+-- H) Trend tag (simple): Rising / Falling / Flat
+DROP VIEW IF EXISTS v_country_trend_tag;
+CREATE VIEW v_country_trend_tag AS
+WITH s AS (
+  SELECT
+    country_code,
+    report_date,
+    AVG(new_cases) OVER (
+      PARTITION BY country_code
+      ORDER BY report_date
+      ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ) AS ma7
+  FROM covid_daily
+),
+d AS (
+  SELECT
+    country_code,
+    report_date,
+    ma7,
+    LAG(ma7) OVER (PARTITION BY country_code ORDER BY report_date) AS prev_ma7
+  FROM s
+)
+SELECT
+  country_code,
+  report_date,
+  ma7,
+  CASE
+    WHEN prev_ma7 IS NULL THEN 'NA'
+    WHEN ma7 > prev_ma7 * 1.05 THEN 'Rising'
+    WHEN ma7 < prev_ma7 * 0.95 THEN 'Falling'
+    ELSE 'Flat'
+  END AS trend_tag
+FROM d;
+
+-- I) Quick exports:
+-- In DB Browser, right-click any view (v_*) → "Export → CSV" for your report.
